@@ -36,6 +36,7 @@ class Gaussians(torch.nn.Module):
         self.register_parameter('_rotations', None)
         self.register_parameter('_opacities', None)
         self._densification_info = None
+        self._low_contribution_streak = None
         self.optimizer = None
         self.percent_dense = 0.0
         self.training_cameras_extent = 1.0
@@ -288,6 +289,8 @@ class Gaussians(torch.nn.Module):
             self._densification_info = self._densification_info[:, valid_mask].contiguous()
         if self._filter_3d is not None:
             self._filter_3d = self._filter_3d[valid_mask].contiguous()
+        if self._low_contribution_streak is not None:
+            self._low_contribution_streak = self._low_contribution_streak[valid_mask].contiguous()
 
     def sort(self, ordering: torch.Tensor) -> None:
         """Applies the given ordering to the Gaussians."""
@@ -304,13 +307,42 @@ class Gaussians(torch.nn.Module):
             self._densification_info = self._densification_info[:, ordering].contiguous()
         if self._filter_3d is not None:
             self._filter_3d = self._filter_3d[ordering].contiguous()
+        if self._low_contribution_streak is not None:
+            self._low_contribution_streak = self._low_contribution_streak[ordering].contiguous()
 
     def reset_densification_info(self):
         self._densification_info = torch.zeros((2, self._means.shape[0]), dtype=torch.float32, device='cuda')
 
-    def adaptive_density_control(self, grad_threshold: float, min_opacity: float, prune_large_gaussians: bool) -> None:
+    def adaptive_density_control(
+        self,
+        grad_threshold: float,
+        min_opacity: float,
+        prune_large_gaussians: bool,
+        min_observations: int = 1,
+        max_primitives: int | None = None,
+        max_growth_per_event: int | None = None,
+    ) -> None:
         """Densify Gaussians and prune those that are not visible or too large."""
-        densification_mask = self.densification_info[1] >= grad_threshold * self.densification_info[0].clamp_min(1.0)
+        observation_count = self.densification_info[0]
+        mean_gradient = self.densification_info[1] / observation_count.clamp_min(1.0)
+        densification_mask = (mean_gradient >= grad_threshold) & (observation_count >= min_observations)
+
+        # Retain only the strongest persistent error signals when the requested growth
+        # would exceed the configured model budget. Duplicating or splitting one source
+        # Gaussian increases the final primitive count by exactly one.
+        growth_budget = densification_mask.sum().item()
+        if max_primitives is not None:
+            growth_budget = min(growth_budget, max(0, max_primitives - self._means.shape[0]))
+        if max_growth_per_event is not None:
+            growth_budget = min(growth_budget, max_growth_per_event)
+        n_candidates = densification_mask.sum().item()
+        if growth_budget < n_candidates:
+            selected_mask = torch.zeros_like(densification_mask)
+            if growth_budget > 0:
+                candidate_indices = torch.where(densification_mask)[0]
+                selected = torch.topk(mean_gradient[candidate_indices], k=growth_budget, sorted=False).indices
+                selected_mask[candidate_indices[selected]] = True
+            densification_mask = selected_mask
         is_small = torch.max(self._scales, dim=1).values <= math.log(self.percent_dense * self.training_cameras_extent)
 
         # duplicate small gaussians
@@ -352,6 +384,12 @@ class Gaussians(torch.nn.Module):
         self._scales = param_groups['scales']
         self._rotations = param_groups['rotations']
 
+        if self._low_contribution_streak is not None:
+            self._low_contribution_streak = torch.cat([
+                self._low_contribution_streak,
+                torch.zeros(n_new_gaussians, dtype=self._low_contribution_streak.dtype, device='cuda'),
+            ])
+
         # if they were set, densification info and 3d filter are now no longer valid
         self._densification_info = None
         self._filter_3d = None
@@ -363,6 +401,46 @@ class Gaussians(torch.nn.Module):
         if prune_large_gaussians:
             prune_mask |= self._scales.max(dim=1).values > math.log(0.1 * self.training_cameras_extent)
         self.prune(prune_mask)
+
+    def conservative_prune(
+        self,
+        scores: torch.Tensor,
+        opacity_threshold: float,
+        contribution_quantile: float,
+        min_consecutive_events: int,
+        max_pruning_ratio: float,
+    ) -> int:
+        """Prune persistently low-opacity, low-contribution Gaussians with a strict per-event cap."""
+        n_gaussians = self._means.shape[0]
+        if n_gaussians == 0:
+            return 0
+        if self._low_contribution_streak is None or self._low_contribution_streak.shape[0] != n_gaussians:
+            self._low_contribution_streak = torch.zeros(n_gaussians, dtype=torch.int16, device='cuda')
+
+        scores = torch.nan_to_num(scores, nan=0.0, posinf=torch.finfo(scores.dtype).max, neginf=0.0)
+        quantile_rank = max(1, min(n_gaussians, int(math.ceil(contribution_quantile * n_gaussians))))
+        contribution_threshold = torch.kthvalue(scores, quantile_rank).values
+        low_value = (self.opacities.flatten() < opacity_threshold) & (scores <= contribution_threshold)
+        self._low_contribution_streak = torch.where(
+            low_value,
+            self._low_contribution_streak + 1,
+            torch.zeros_like(self._low_contribution_streak),
+        )
+
+        candidates = self._low_contribution_streak >= min_consecutive_events
+        n_candidates = candidates.sum().item()
+        max_remove = min(n_candidates, int(max_pruning_ratio * n_gaussians))
+        if max_remove <= 0:
+            return 0
+
+        prune_mask = candidates
+        if max_remove < n_candidates:
+            candidate_indices = torch.where(candidates)[0]
+            selected = torch.topk(scores[candidate_indices], k=max_remove, largest=False, sorted=False).indices
+            prune_mask = torch.zeros_like(candidates)
+            prune_mask[candidate_indices[selected]] = True
+        self.prune(prune_mask)
+        return max_remove
 
     def mcmc_densification(self, min_opacity: float, cap_max: int) -> None:
         """Relocates low-opacity/degenerate Gaussians and adds new ones up to a cap."""

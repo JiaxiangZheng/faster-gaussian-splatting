@@ -139,7 +139,7 @@ class FasterGSRenderer(BaseRenderer):
         return image
 
     @torch.inference_mode()
-    def compute_pruning_scores(self, dataset: BaseDataset) -> torch.Tensor:
+    def compute_pruning_scores(self, dataset: BaseDataset | list[View]) -> torch.Tensor:
         """Computes the pruning scores for the current dataset."""
         scores = torch.zeros(self.model.gaussians.means.shape[0], device=self.model.gaussians.means.device, dtype=torch.float32)
         for view in dataset:

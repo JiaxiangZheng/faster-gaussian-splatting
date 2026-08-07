@@ -20,6 +20,30 @@ from Optim.Samplers.DatasetSamplers import DatasetSampler
     DENSIFICATION_INTERVAL=100,
     DENSIFICATION_GRAD_THRESHOLD=0.0002,  # only used when USE_MCMC=False
     DENSIFICATION_PERCENT_DENSE=0.01,  # only used when USE_MCMC=False
+    ERROR_GUIDED_DENSIFICATION=Framework.ConfigParameterList(
+        USE=False,
+        MIN_OBSERVATIONS=4,
+        MAX_PRIMITIVES=3_000_000,
+        MAX_GROWTH_PER_EVENT=100_000,
+    ),
+    OPTIMIZER_UPDATE_SCHEDULE=Framework.ConfigParameterList(
+        USE=False,
+        SECOND_STAGE_START=20_000,
+        SECOND_STAGE_INTERVAL=2,
+        THIRD_STAGE_START=25_000,
+        THIRD_STAGE_INTERVAL=4,
+    ),
+    CONSERVATIVE_PRUNING=Framework.ConfigParameterList(
+        USE=False,
+        START_ITERATION=18_000,
+        END_ITERATION=30_000,
+        INTERVAL=3_000,
+        NUM_VIEWS=8,
+        OPACITY_THRESHOLD=0.02,
+        CONTRIBUTION_QUANTILE=0.15,
+        MIN_CONSECUTIVE_EVENTS=2,
+        MAX_PRUNING_RATIO=0.10,
+    ),
     SPEEDYSPLAT_PRUNING=Framework.ConfigParameterList(
         USE=False,  # only used when USE_MCMC=False
         START_ITERATION=6_000,
@@ -77,6 +101,7 @@ class FasterGSTrainer(GuiTrainer):
         super().__init__(**kwargs)
         self.train_sampler = None
         self.loss = None
+        self._optimizer_accumulation_steps = 0
 
     @pre_training_callback(priority=50)
     @torch.no_grad()
@@ -124,7 +149,14 @@ class FasterGSTrainer(GuiTrainer):
         if self.USE_MCMC:
             self.model.gaussians.mcmc_densification(min_opacity=0.005, cap_max=self.MAX_PRIMITIVES)
         else:
-            self.model.gaussians.adaptive_density_control(self.DENSIFICATION_GRAD_THRESHOLD, 0.005, iteration > self.OPACITY_RESET_INTERVAL)
+            self.model.gaussians.adaptive_density_control(
+                self.DENSIFICATION_GRAD_THRESHOLD,
+                0.005,
+                iteration > self.OPACITY_RESET_INTERVAL,
+                min_observations=self.ERROR_GUIDED_DENSIFICATION.MIN_OBSERVATIONS if self.ERROR_GUIDED_DENSIFICATION.USE else 1,
+                max_primitives=self.ERROR_GUIDED_DENSIFICATION.MAX_PRIMITIVES if self.ERROR_GUIDED_DENSIFICATION.USE else None,
+                max_growth_per_event=self.ERROR_GUIDED_DENSIFICATION.MAX_GROWTH_PER_EVENT if self.ERROR_GUIDED_DENSIFICATION.USE else None,
+            )
 
             if self.SPEEDYSPLAT_PRUNING.USE and self.SPEEDYSPLAT_PRUNING.START_ITERATION <= iteration < self.SPEEDYSPLAT_PRUNING.END_ITERATION and iteration % self.SPEEDYSPLAT_PRUNING.INTERVAL == 0:
                 # Soft Pruning (see https://github.com/j-alex-hanson/speedy-splat/blob/e480b2c3944e4aac4e251307216fe1b8d6a0afc3/train.py#L178-L188)
@@ -193,12 +225,48 @@ class FasterGSTrainer(GuiTrainer):
         loss = self.loss(image, rgb_gt)
         # backward
         loss.backward()
-        # optimizer step
-        self.model.gaussians.optimizer.step()
-        self.model.gaussians.optimizer.zero_grad()
-        self.model.gaussians.post_optimizer_step(inject_noise=self.USE_MCMC)
+        self._optimizer_accumulation_steps += 1
+        optimization_step = iteration + 1
+        update_interval = 1
+        if self.OPTIMIZER_UPDATE_SCHEDULE.USE:
+            if optimization_step >= self.OPTIMIZER_UPDATE_SCHEDULE.THIRD_STAGE_START:
+                update_interval = self.OPTIMIZER_UPDATE_SCHEDULE.THIRD_STAGE_INTERVAL
+            elif optimization_step >= self.OPTIMIZER_UPDATE_SCHEDULE.SECOND_STAGE_START:
+                update_interval = self.OPTIMIZER_UPDATE_SCHEDULE.SECOND_STAGE_INTERVAL
+        should_update = optimization_step % update_interval == 0 or optimization_step == self.NUM_ITERATIONS
+        if should_update:
+            # Average accumulated gradients so the effective learning-rate scale does
+            # not change when optimizer updates become less frequent.
+            if self._optimizer_accumulation_steps > 1:
+                for group in self.model.gaussians.optimizer.param_groups:
+                    for parameter in group['params']:
+                        if parameter.grad is not None:
+                            parameter.grad.div_(self._optimizer_accumulation_steps)
+            self.model.gaussians.optimizer.step()
+            self.model.gaussians.optimizer.zero_grad()
+            self.model.gaussians.post_optimizer_step(inject_noise=self.USE_MCMC)
+            self._optimizer_accumulation_steps = 0
         if self.model.ppisp is not None:
             self.model.ppisp.step()
+
+    @training_callback(active='CONSERVATIVE_PRUNING.USE', priority=85, start_iteration='CONSERVATIVE_PRUNING.START_ITERATION', end_iteration='CONSERVATIVE_PRUNING.END_ITERATION', iteration_stride='CONSERVATIVE_PRUNING.INTERVAL')
+    @torch.no_grad()
+    def conservative_pruning(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Prune only Gaussians that remain low-opacity and low-contribution across scoring events."""
+        train_dataset = dataset.train()
+        n_views = min(self.CONSERVATIVE_PRUNING.NUM_VIEWS, len(train_dataset))
+        # Evenly spaced views are deterministic and give broad camera coverage without
+        # paying the cost of scoring the complete training set.
+        view_indices = torch.linspace(0, len(train_dataset) - 1, steps=n_views).round().long().tolist()
+        scores = self.renderer.compute_pruning_scores([train_dataset[index] for index in view_indices])
+        n_pruned = self.model.gaussians.conservative_prune(
+            scores,
+            opacity_threshold=self.CONSERVATIVE_PRUNING.OPACITY_THRESHOLD,
+            contribution_quantile=self.CONSERVATIVE_PRUNING.CONTRIBUTION_QUANTILE,
+            min_consecutive_events=self.CONSERVATIVE_PRUNING.MIN_CONSECUTIVE_EVENTS,
+            max_pruning_ratio=self.CONSERVATIVE_PRUNING.MAX_PRUNING_RATIO,
+        )
+        Logger.log_info(f'conservative pruning at iteration {iteration}: removed {n_pruned:,} Gaussians')
 
     @training_callback(active='SPEEDYSPLAT_PRUNING.USE', priority=70, start_iteration='SPEEDYSPLAT_PRUNING.START_ITERATION', end_iteration='SPEEDYSPLAT_PRUNING.END_ITERATION', iteration_stride='SPEEDYSPLAT_PRUNING.INTERVAL')
     @torch.no_grad()
