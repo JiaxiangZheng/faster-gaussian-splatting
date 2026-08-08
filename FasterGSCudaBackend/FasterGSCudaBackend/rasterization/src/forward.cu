@@ -34,7 +34,9 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
     const float center_y,
     const float near_plane,
     const float far_plane,
-    const bool proper_antialiasing)
+    const bool proper_antialiasing,
+    const bool* vcd_high_error_mask,
+    uint* vcd_counts)
 {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const dim3 block(config::tile_width, config::tile_height, 1);
@@ -147,6 +149,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
         end_bit, \
         width, \
         height, \
+        vcd_high_error_mask, \
+        vcd_counts, \
         n_buckets, \
         instance_primitive_indices_selector
     if (end_bit <= 16) diff_rasterize<ushort>(DIFF_RASTERIZE_ARGS);
@@ -173,6 +177,8 @@ void faster_gs::rasterization::diff_rasterize(
     const int end_bit,
     const int width,
     const int height,
+    const bool* vcd_high_error_mask,
+    uint* vcd_counts,
     int& n_buckets,
     int& instance_primitive_indices_selector)
 {
@@ -236,23 +242,30 @@ void faster_gs::rasterization::diff_rasterize(
     char* bucket_buffers_blob = resize_bucket_buffers(required<BucketBuffers>(n_buckets));
     BucketBuffers bucket_buffers = BucketBuffers::from_blob(bucket_buffers_blob, n_buckets);
 
-    kernels::forward::blend_cu<<<grid, block>>>(
-        tile_buffers.instance_ranges,
-        tile_buffers.buckets_offset,
-        instance_buffers.primitive_indices.Current(),
-        primitive_buffers.mean2d,
-        primitive_buffers.conic_opacity,
-        primitive_buffers.color,
-        bg_color,
-        image,
-        tile_buffers.final_transmittances,
-        tile_buffers.max_n_processed,
-        tile_buffers.n_processed,
-        bucket_buffers.tile_index,
-        bucket_buffers.color_transmittance,
-        width,
-        height,
+    #define BLEND_ARGS \
+        tile_buffers.instance_ranges, \
+        tile_buffers.buckets_offset, \
+        instance_buffers.primitive_indices.Current(), \
+        primitive_buffers.mean2d, \
+        primitive_buffers.conic_opacity, \
+        primitive_buffers.color, \
+        bg_color, \
+        image, \
+        tile_buffers.final_transmittances, \
+        tile_buffers.max_n_processed, \
+        tile_buffers.n_processed, \
+        bucket_buffers.tile_index, \
+        bucket_buffers.color_transmittance, \
+        vcd_high_error_mask, \
+        vcd_counts, \
+        width, \
+        height, \
         grid.x
-    );
+    if (vcd_high_error_mask != nullptr && vcd_counts != nullptr) {
+        kernels::forward::blend_cu<true><<<grid, block>>>(BLEND_ARGS);
+    } else {
+        kernels::forward::blend_cu<false><<<grid, block>>>(BLEND_ARGS);
+    }
+    #undef BLEND_ARGS
     CHECK_CUDA(config::debug, "blend")
 }

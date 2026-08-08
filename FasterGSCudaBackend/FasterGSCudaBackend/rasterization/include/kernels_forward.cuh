@@ -360,6 +360,7 @@ namespace faster_gs::rasterization::kernels::forward {
         tile_n_buckets[tile_idx] = n_buckets;
     }
 
+    template <bool AccumulateVCD>
     __global__ void __launch_bounds__(config::block_size_blend) blend_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_buckets_offset,
@@ -374,6 +375,8 @@ namespace faster_gs::rasterization::kernels::forward {
         uint* __restrict__ tile_n_processed,
         uint* __restrict__ bucket_tile_index,
         float4* __restrict__ bucket_color_transmittance,
+        const bool* __restrict__ vcd_high_error_mask,
+        uint* __restrict__ vcd_counts,
         const uint width,
         const uint height,
         const uint grid_width)
@@ -384,6 +387,9 @@ namespace faster_gs::rasterization::kernels::forward {
         const uint thread_rank = block.thread_rank();
         const uint2 pixel_coords = make_uint2(group_index.x * config::tile_width + thread_index.x, group_index.y * config::tile_height + thread_index.y);
         const bool inside = pixel_coords.x < width && pixel_coords.y < height;
+        const uint pixel_idx = width * pixel_coords.y + pixel_coords.x;
+        bool count_vcd = false;
+        if constexpr (AccumulateVCD) count_vcd = inside && vcd_high_error_mask[pixel_idx];
         const float2 pixel = make_float2(__uint2float_rn(pixel_coords.x), __uint2float_rn(pixel_coords.y)) + 0.5f;
         // setup tile info
         const uint tile_idx = group_index.y * grid_width + group_index.x;
@@ -399,6 +405,7 @@ namespace faster_gs::rasterization::kernels::forward {
         __shared__ float2 collected_mean2d[config::block_size_blend];
         __shared__ float4 collected_conic_opacity[config::block_size_blend];
         __shared__ float3 collected_color[config::block_size_blend];
+        __shared__ uint collected_primitive_indices[config::block_size_blend];
         // initialize local storage
         float3 color_pixel = make_float3(0.0f);
         float transmittance = 1.0f;
@@ -414,6 +421,7 @@ namespace faster_gs::rasterization::kernels::forward {
                 collected_conic_opacity[thread_rank] = primitive_conic_opacity[primitive_idx];
                 const float3 color = fmaxf(primitive_color[primitive_idx], 0.0f);
                 collected_color[thread_rank] = color;
+                if constexpr (AccumulateVCD) collected_primitive_indices[thread_rank] = primitive_idx;
             }
             block.sync();
             const int current_batch_size = min(config::block_size_blend, n_points_remaining);
@@ -439,11 +447,21 @@ namespace faster_gs::rasterization::kernels::forward {
                 const float alpha = opacity * gaussian;
                 if (config::original_opacity_interpretation && alpha < config::min_alpha_threshold) continue;
 
+                // FastGS VCD: count high-error pixels inside each contributing
+                // Gaussian footprint. Match the reference implementation by not
+                // counting the fragment that triggers transmittance early-out.
+                const float next_transmittance = transmittance * (1.0f - alpha);
+                if constexpr (AccumulateVCD) {
+                    if (count_vcd && next_transmittance >= config::transmittance_threshold) {
+                        atomicAdd(&vcd_counts[collected_primitive_indices[j]], 1u);
+                    }
+                }
+
                 // blend fragment into pixel color
                 color_pixel += transmittance * alpha * collected_color[j];
 
                 // update transmittance
-                transmittance *= 1.0f - alpha;
+                transmittance = next_transmittance;
 
                 // update the number of used Gaussians
                 n_processed_and_used = n_processed;
@@ -459,7 +477,6 @@ namespace faster_gs::rasterization::kernels::forward {
             // apply background color
             color_pixel += transmittance * bg_color[0];
             // store results
-            const uint pixel_idx = width * pixel_coords.y + pixel_coords.x;
             const uint n_pixels = width * height;
             image[pixel_idx] = color_pixel.x;
             image[n_pixels + pixel_idx] = color_pixel.y;

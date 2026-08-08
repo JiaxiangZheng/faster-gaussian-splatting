@@ -176,3 +176,28 @@ def update_pruning_scores(
         sh_coefficients_rest,
         *rasterizer_settings.as_tuple(),
     )
+
+
+def accumulate_vcd_counts(
+    counts: torch.Tensor,
+    high_error_mask: torch.Tensor,
+    means: torch.Tensor,
+    scales: torch.Tensor,
+    rotations: torch.Tensor,
+    opacities: torch.Tensor,
+    sh_coefficients_0: torch.Tensor,
+    sh_coefficients_rest: torch.Tensor,
+    rasterizer_settings: RasterizerSettings,
+) -> None:
+    """Accumulate FastGS VCD high-error footprint counts for one view."""
+    _C.accumulate_vcd_counts(
+        counts,
+        high_error_mask,
+        means,
+        scales,
+        rotations,
+        opacities,
+        sh_coefficients_0,
+        sh_coefficients_rest,
+        *rasterizer_settings.as_tuple(),
+    )

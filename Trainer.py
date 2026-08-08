@@ -20,6 +20,12 @@ from Optim.Samplers.DatasetSamplers import DatasetSampler
     DENSIFICATION_INTERVAL=100,
     DENSIFICATION_GRAD_THRESHOLD=0.0002,  # only used when USE_MCMC=False
     DENSIFICATION_PERCENT_DENSE=0.01,  # only used when USE_MCMC=False
+    VCD=Framework.ConfigParameterList(
+        USE=False,  # FastGS multi-view consistent densification; incompatible with USE_MCMC=True
+        NUM_VIEWS=10,
+        LOSS_THRESHOLD=0.1,
+        SCORE_THRESHOLD=5,
+    ),
     SPEEDYSPLAT_PRUNING=Framework.ConfigParameterList(
         USE=False,  # only used when USE_MCMC=False
         START_ITERATION=6_000,
@@ -124,7 +130,25 @@ class FasterGSTrainer(GuiTrainer):
         if self.USE_MCMC:
             self.model.gaussians.mcmc_densification(min_opacity=0.005, cap_max=self.MAX_PRIMITIVES)
         else:
-            self.model.gaussians.adaptive_density_control(self.DENSIFICATION_GRAD_THRESHOLD, 0.005, iteration > self.OPACITY_RESET_INTERVAL)
+            vcd_scores = None
+            if self.VCD.USE:
+                training_views = list(dataset.train())
+                if not training_views:
+                    raise RuntimeError('VCD requires at least one training view')
+                if self.VCD.NUM_VIEWS < 1:
+                    raise ValueError('VCD.NUM_VIEWS must be at least 1')
+                n_views = min(self.VCD.NUM_VIEWS, len(training_views))
+                selected_indices = torch.randperm(len(training_views))[:n_views].tolist()
+                sampled_views = [training_views[idx] for idx in selected_indices]
+                vcd_scores = self.renderer.compute_vcd_scores(sampled_views, self.VCD.LOSS_THRESHOLD)
+
+            self.model.gaussians.adaptive_density_control(
+                self.DENSIFICATION_GRAD_THRESHOLD,
+                0.005,
+                iteration > self.OPACITY_RESET_INTERVAL,
+                vcd_scores=vcd_scores,
+                vcd_score_threshold=self.VCD.SCORE_THRESHOLD,
+            )
 
             if self.SPEEDYSPLAT_PRUNING.USE and self.SPEEDYSPLAT_PRUNING.START_ITERATION <= iteration < self.SPEEDYSPLAT_PRUNING.END_ITERATION and iteration % self.SPEEDYSPLAT_PRUNING.INTERVAL == 0:
                 # Soft Pruning (see https://github.com/j-alex-hanson/speedy-splat/blob/e480b2c3944e4aac4e251307216fe1b8d6a0afc3/train.py#L178-L188)

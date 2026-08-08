@@ -308,9 +308,20 @@ class Gaussians(torch.nn.Module):
     def reset_densification_info(self):
         self._densification_info = torch.zeros((2, self._means.shape[0]), dtype=torch.float32, device='cuda')
 
-    def adaptive_density_control(self, grad_threshold: float, min_opacity: float, prune_large_gaussians: bool) -> None:
+    def adaptive_density_control(
+        self,
+        grad_threshold: float,
+        min_opacity: float,
+        prune_large_gaussians: bool,
+        vcd_scores: torch.Tensor | None = None,
+        vcd_score_threshold: int = 5,
+    ) -> None:
         """Densify Gaussians and prune those that are not visible or too large."""
         densification_mask = self.densification_info[1] >= grad_threshold * self.densification_info[0].clamp_min(1.0)
+        if vcd_scores is not None:
+            if vcd_scores.numel() != densification_mask.numel():
+                raise ValueError('VCD scores must contain one element per Gaussian')
+            densification_mask &= vcd_scores > vcd_score_threshold
         is_small = torch.max(self._scales, dim=1).values <= math.log(self.percent_dense * self.training_cameras_extent)
 
         # duplicate small gaussians

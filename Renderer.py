@@ -7,13 +7,13 @@ import torch
 import Framework
 from Cameras.Perspective import PerspectiveCamera
 from Datasets.Base import BaseDataset
-from Datasets.utils import View
+from Datasets.utils import View, apply_background_color
 from Logging import Logger
 from Methods.Base.Renderer import BaseModel
 from Methods.Base.Renderer import BaseRenderer
 from Methods.FasterGS.Model import FasterGSModel
 from Methods.FasterGS.utils import rgb_to_sh0
-from Methods.FasterGS.FasterGSCudaBackend import diff_rasterize, rasterize, update_pruning_scores, RasterizerSettings
+from Methods.FasterGS.FasterGSCudaBackend import accumulate_vcd_counts, diff_rasterize, rasterize, update_pruning_scores, RasterizerSettings
 
 
 def extract_settings(
@@ -154,6 +154,54 @@ class FasterGSRenderer(BaseRenderer):
                 rasterizer_settings=extract_settings(view, self.model.gaussians.active_sh_bases, view.camera.background_color, self.PROPER_ANTIALIASING),
             )
         return scores
+
+    @torch.inference_mode()
+    def compute_vcd_scores(self, views: list[View], loss_threshold: float) -> torch.Tensor:
+        """Compute FastGS multi-view consistent densification scores.
+
+        Each score is the average number of normalized-L1 high-error pixels
+        covered by a Gaussian across the sampled views.
+        """
+        if not views:
+            raise Framework.RendererError('VCD requires at least one training view')
+
+        counts = torch.zeros(
+            self.model.gaussians.means.shape[0],
+            device=self.model.gaussians.means.device,
+            dtype=torch.int32,
+        )
+        for view in views:
+            bg_color = view.camera.background_color
+            image = self.render_image_training(view, update_densification_info=False, bg_color=bg_color)
+            rgb_gt = view.rgb.to(device=image.device, non_blocking=True)
+            if (alpha_gt := view.alpha) is not None:
+                alpha_gt = alpha_gt.to(device=image.device, non_blocking=True)
+                rgb_gt = apply_background_color(rgb_gt, alpha_gt, bg_color)
+
+            l1_map = torch.mean(torch.abs(image - rgb_gt), dim=0)
+            l1_min = torch.amin(l1_map)
+            l1_range = torch.amax(l1_map) - l1_min
+            normalized_l1 = (l1_map - l1_min) / l1_range.clamp_min(torch.finfo(l1_map.dtype).eps)
+            high_error_mask = (normalized_l1 > loss_threshold).contiguous()
+
+            accumulate_vcd_counts(
+                counts=counts,
+                high_error_mask=high_error_mask,
+                means=self.model.gaussians.means,
+                scales=self.model.gaussians.raw_scales,
+                rotations=self.model.gaussians.raw_rotations,
+                opacities=self.model.gaussians.raw_opacities,
+                sh_coefficients_0=self.model.gaussians.sh_coefficients_0,
+                sh_coefficients_rest=self.model.gaussians.sh_coefficients_rest,
+                rasterizer_settings=extract_settings(
+                    view,
+                    self.model.gaussians.active_sh_bases,
+                    bg_color,
+                    self.PROPER_ANTIALIASING,
+                ),
+            )
+
+        return torch.div(counts, len(views), rounding_mode='floor')
 
     def postprocess_outputs(self, outputs: dict[str, torch.Tensor], *_) -> dict[str, torch.Tensor]:
         """Postprocesses the model outputs, returning tensors of shape 3xHxW."""

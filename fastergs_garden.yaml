@@ -66,9 +66,14 @@ TRAINING:
         FPS_ROLLING_AVERAGE_SIZE: 100
     DENSIFICATION_START_ITERATION: 600  # while official code states 500, densification actually starts at 600 there
     DENSIFICATION_END_ITERATION: 14_900  # should be set to 24900 when using MCMC; while official code states 15000, densification actually stops at 14900 there
-    DENSIFICATION_INTERVAL: 100
+    DENSIFICATION_INTERVAL: 500  # FastGS base setting; use 100 for the higher-quality FastGS-Big schedule
     DENSIFICATION_GRAD_THRESHOLD: 0.0002  # only used when USE_MCMC=False
     DENSIFICATION_PERCENT_DENSE: 0.01  # only used when USE_MCMC=False
+    VCD:
+        USE: true
+        NUM_VIEWS: 10
+        LOSS_THRESHOLD: 0.06  # FastGS scene-specific setting for garden; 0.1 is the general default
+        SCORE_THRESHOLD: 5
     SPEEDYSPLAT_PRUNING:
         USE: false  # only used when USE_MCMC=False
         START_ITERATION: 6_000

@@ -27,6 +27,7 @@ The `main` branch provides our fast 3DGS implementation with many additional fea
 
 - Anti-aliasing improvements based on [Mip-Splatting](https://niujinshuchong.github.io/mip-splatting/)
 - MCMC densification based on [3DGS-MCMC](https://ubc-vision.github.io/3dgs-mcmc/)
+- Multi-view consistent densification (VCD) based on [FastGS](https://github.com/fastgs/FastGS)
 - Different Gaussian truncation modes enabled by a revised opacity interpretation within the rasterizer
 - Improved random initialization through visibility and/or mask-based carving
 - Random background color training to reduce false transparency
@@ -118,6 +119,22 @@ exporting trained models to .ply files via `convert_to_ply.py`,
 and interactive rendering via `gui.py`.
 
 For detailed instructions, please refer to the [NeRFICG repository](https://github.com/nerficg-project/nerficg).
+
+### FastGS VCD
+
+The optional VCD integration uses normalized per-pixel L1 error maps from randomly sampled training views to gate the original gradient-based adaptive density control. It can be configured through:
+
+```yaml
+TRAINING:
+    DENSIFICATION_INTERVAL: 500
+    VCD:
+        USE: true
+        NUM_VIEWS: 10
+        LOSS_THRESHOLD: 0.1
+        SCORE_THRESHOLD: 5
+```
+
+`DENSIFICATION_INTERVAL: 500` matches the standard FastGS schedule; using `100` corresponds to the more expensive FastGS-Big schedule. VCD applies only to the original ADC path and is ignored when `USE_MCMC` is enabled. Reinstall `FasterGSCudaBackend` after changing to a revision that adds VCD because the feature includes a CUDA extension update.
 
 
 ## Acknowledgements

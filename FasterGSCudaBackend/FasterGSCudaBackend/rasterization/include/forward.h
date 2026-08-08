@@ -33,7 +33,9 @@ namespace faster_gs::rasterization {
         const float center_y,
         const float near_plane,
         const float far_plane,
-        const bool proper_antialiasing);
+        const bool proper_antialiasing,
+        const bool* vcd_high_error_mask,
+        uint* vcd_counts);
 
     template <typename KeyT>
     void diff_rasterize(
@@ -52,6 +54,8 @@ namespace faster_gs::rasterization {
         const int end_bit,
         const int width,
         const int height,
+        const bool* vcd_high_error_mask,
+        uint* vcd_counts,
         int& n_buckets,
         int& instance_primitive_indices_selector);
 
